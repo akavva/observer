@@ -3,6 +3,7 @@ kind: Pod
 metadata:
   name: resource-observer-demo
 spec:
+  restartPolicy: Never
   shareProcessNamespace: true
   containers:
   - name: barebone-app
@@ -10,13 +11,13 @@ spec:
     command: ["/bin/sh", "-c"]
     args:
       - |
-        echo "App started. Generating genuine native CPU load..."
-        for i in $(seq 1 10); do
-          # This creates a heavy child process burst that exits quickly
-          dd if=/dev/urandom bs=1M count=40 2>/dev/null | md5sum > /dev/null
+        echo "PROFILE_TARGET_MARKER: generating CPU/RAM load..."
+        for i in $(seq 1 15); do
+          dd if=/dev/urandom bs=1M count=50 2>/dev/null | md5sum > /dev/null
           sleep 0.5
         done
         echo "App finished."
+        sleep 10
 
   - name: observer
     image: alpine
@@ -24,72 +25,101 @@ spec:
     args:
       - |
         echo "Observer active. Waiting for target process..."
-        sleep 2
-        
-        TARGET_PID=$(ps -ef | grep "native CPU load" | grep -v "grep" | awk '{print $1}')
+        WAIT=0
+        TARGET_PID=""
+        while [ -z "$TARGET_PID" ] && [ "$WAIT" -lt 100 ]; do
+          TARGET_PID=$(ps -ef | grep "PROFILE_TARGET_MARKER" | grep -v grep | awk '{print $1}' | head -n1)
+          [ -z "$TARGET_PID" ] && sleep 0.2
+          WAIT=$((WAIT + 1))
+        done
         if [ -z "$TARGET_PID" ]; then
-          TARGET_PID=$(ps -ef | grep -v "observer" | grep -v "ps -ef" | grep -v "/pause" | awk 'NR>1 {print $1}' | head -n 1)
+          echo "ERROR: could not detect target PID within timeout."
+          exit 1
         fi
+        echo "Tracking PID $TARGET_PID and its live descendant tree..."
 
-        echo "Tracking PID $TARGET_PID using cumulative child ticks..."
-        
-        MAX_MEM=0
-        MAX_CPU=0
-        CLK_TCK=$(getconf CLK_TCK)
-        PAGE_SIZE=$(getconf PAGESIZE)
+        CLK_TCK=$(getconf CLK_TCK 2>/dev/null); [ -z "$CLK_TCK" ] && CLK_TCK=100
+        PAGE_KB=$(getconf PAGESIZE 2>/dev/null)
+        if [ -n "$PAGE_KB" ]; then PAGE_KB=$((PAGE_KB / 1024)); else PAGE_KB=4; fi
+
+        MAX_RSS_KB=0
+        MAX_CPU_CORES=0
+        PREV_TICKS=0
+        PREV_TS=$(date +%s)
+        FIRST=1
 
         while [ -d "/proc/$TARGET_PID" ]; do
-          # --- RAM: Check RSS memory size of the parent shell ---
-          if [ -f "/proc/$TARGET_PID/statm" ]; then
-            PAGES=$(cat /proc/$TARGET_PID/statm | awk '{print $2}')
-            MEM_KB=$(expr $PAGES \* $PAGE_SIZE / 1024)
-            if [ $MEM_KB -gt $MAX_MEM ]; then MAX_MEM=$MEM_KB; fi
+          ALL_PIDS=""
+          for d in /proc/[0-9]*; do
+            ALL_PIDS="$ALL_PIDS ${d#/proc/}"
+          done
+
+          SET=" $TARGET_PID "
+          ROUND=0
+          CHANGED=1
+          while [ "$CHANGED" -eq 1 ] && [ "$ROUND" -lt 15 ]; do
+            CHANGED=0
+            for p in $ALL_PIDS; do
+              case "$SET" in *" $p "*) continue ;; esac
+              [ -f "/proc/$p/stat" ] || continue
+              STATLINE=$(cat /proc/$p/stat 2>/dev/null) || continue
+              PPID=$(echo "$STATLINE" | awk -F')' '{n=split($2,a," "); print a[2]}')
+              case "$SET" in
+                *" $PPID "*) SET="$SET$p "; CHANGED=1 ;;
+              esac
+            done
+            ROUND=$((ROUND + 1))
+          done
+
+          SUM_TICKS=0
+          SUM_RSS_PAGES=0
+          for p in $SET; do
+            [ -f "/proc/$p/stat" ] || continue
+            STATLINE=$(cat /proc/$p/stat 2>/dev/null) || continue
+            READ=$(echo "$STATLINE" | awk -F')' '{n=split($2,a," "); print a[12], a[13], a[14], a[15]}')
+            UT=$(echo $READ | awk '{print $1}'); UT=${UT:-0}
+            ST=$(echo $READ | awk '{print $2}'); ST=${ST:-0}
+            CUT=$(echo $READ | awk '{print $3}'); CUT=${CUT:-0}
+            CST=$(echo $READ | awk '{print $4}'); CST=${CST:-0}
+            SUM_TICKS=$((SUM_TICKS + UT + ST + CUT + CST))
+
+            if [ -f "/proc/$p/statm" ]; then
+              RSS_PAGES=$(awk '{print $2}' /proc/$p/statm 2>/dev/null)
+              RSS_PAGES=${RSS_PAGES:-0}
+              SUM_RSS_PAGES=$((SUM_RSS_PAGES + RSS_PAGES))
+            fi
+          done
+
+          SUM_RSS_KB=$((SUM_RSS_PAGES * PAGE_KB))
+          [ "$SUM_RSS_KB" -gt "$MAX_RSS_KB" ] && MAX_RSS_KB=$SUM_RSS_KB
+
+          NOW_TS=$(date +%s)
+          if [ "$FIRST" -eq 0 ]; then
+            DT=$((NOW_TS - PREV_TS)); [ "$DT" -lt 1 ] && DT=1
+            DELTA=$((SUM_TICKS - PREV_TICKS))
+            CPU_CORES=$(awk -v d="$DELTA" -v t="$CLK_TCK" -v s="$DT" 'BEGIN{printf "%.2f", d/t/s}')
+            IS_MAX=$(awk -v c="$CPU_CORES" -v m="$MAX_CPU_CORES" 'BEGIN{print (c>m)?1:0}')
+            [ "$IS_MAX" -eq 1 ] && MAX_CPU_CORES=$CPU_CORES
+            echo "sample: cpu=${CPU_CORES} cores | rss=$((SUM_RSS_KB/1024))Mi | tree_size=$(echo $SET | wc -w)"
           fi
-          
-          # --- CPU: Capture parent + cumulative exited children ticks ---
-          STAT1=$(cat /proc/$TARGET_PID/stat 2>/dev/null)
-          if [ -z "$STAT1" ]; then break; fi
-          
-          # Sum fields: 14(utime) + 15(stime) + 16(cutime) + 17(cstime)
-          TOTAL1=$(echo $STAT1 | awk '{print $14 + $15 + $16 + $17}')
-          
+          FIRST=0
+          PREV_TICKS=$SUM_TICKS
+          PREV_TS=$NOW_TS
           sleep 1
-          
-          STAT2=$(cat /proc/$TARGET_PID/stat 2>/dev/null)
-          if [ -z "$STAT2" ]; then break; fi
-          TOTAL2=$(echo $STAT2 | awk '{print $14 + $15 + $16 + $17}')
-          
-          # Calculate the core usage rate over that 1-second window
-          TICKS_USED=$(expr $TOTAL2 - $TOTAL1)
-          CPU_CORES=$(echo "$TICKS_USED $CLK_TCK" | awk '{printf "%.2f", $1 / $2}')
-          
-          # Track peak CPU core utilization
-          IS_PEAK=$(echo "$CPU_CORES $MAX_CPU" | awk '{if ($1 > $2) print 1; else print 0}')
-          if [ "$IS_PEAK" -eq 1 ]; then MAX_CPU=$CPU_CORES; fi
         done
-        
-        # Sizing Calculations (Giving a base minimum floor for tiny containers)
-        MAX_MB=$(expr $MAX_MEM / 1024)
-        if [ $MAX_MB -lt 4 ]; then MAX_MB=4; fi
-        REQ_MEM=$(expr $MAX_MB + 15)
-        LIM_MEM=$(expr $REQ_MEM \* 2)
-        
-        REQ_CPU=$MAX_CPU
-        # If CPU registered as 0.00, default request/limit floor to avoid 0 values
-        IS_ZERO=$(echo "$REQ_CPU" | awk '{if ($1 == 0.00) print 1; else print 0}')
-        if [ "$IS_ZERO" -eq 1 ]; then
-          REQ_CPU="0.05"
-          LIM_CPU="0.10"
-        else
-          LIM_CPU=$(echo "$MAX_CPU" | awk '{printf "%.2f", $1 * 1.5}')
-        fi
-        
+
+        MAX_MB=$((MAX_RSS_KB / 1024))
+        [ "$MAX_MB" -lt 1 ] && MAX_MB=1
+
         echo "---------------------------------------------------"
-        echo "FULL PROFILING RESULTS FOR BAREBONE-APP:"
-        echo "  Peak Memory Consumed : ${MAX_MB} MB"
-        echo "  Peak CPU Cores Used  : ${MAX_CPU} Cores"
+        echo "PROFILING RESULT (full descendant tree):"
+        echo "  Peak CPU : ${MAX_CPU_CORES} cores"
+        echo "  Peak RAM : ${MAX_MB} Mi"
         echo "---------------------------------------------------"
-        echo "RECOMMENDED SIZING VALUES:"
-        echo "  RAM -> Request (X): ${REQ_MEM}Mi | Limit (Y): ${LIM_MEM}Mi"
-        echo "  CPU -> Request (X): ${REQ_CPU}  | Limit (Y): ${LIM_CPU}"
+        echo "PROVISIONAL single-run sizing (not production values):"
+        echo "  CPU -> request: ${MAX_CPU_CORES}  | limit: $(awk -v c="$MAX_CPU_CORES" 'BEGIN{printf "%.2f", c*1.2}')"
+        echo "  RAM -> request: $(awk -v m="$MAX_MB" 'BEGIN{printf "%.0f", m*1.1}')Mi | limit: $(awk -v m="$MAX_MB" 'BEGIN{printf "%.0f", m*1.3}')Mi"
         echo "---------------------------------------------------"
+        echo "NOTE: this is ONE run. Repeat across ~20 runs and use"
+        echo "median (request) / P95+buffer (limit) before trusting"
+        echo "these as real resource values."
