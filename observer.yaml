@@ -1,0 +1,95 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: resource-observer-demo
+spec:
+  shareProcessNamespace: true
+  containers:
+  - name: barebone-app
+    image: alpine
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        echo "App started. Generating genuine native CPU load..."
+        for i in $(seq 1 10); do
+          # This creates a heavy child process burst that exits quickly
+          dd if=/dev/urandom bs=1M count=40 2>/dev/null | md5sum > /dev/null
+          sleep 0.5
+        done
+        echo "App finished."
+
+  - name: observer
+    image: alpine
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        echo "Observer active. Waiting for target process..."
+        sleep 2
+        
+        TARGET_PID=$(ps -ef | grep "native CPU load" | grep -v "grep" | awk '{print $1}')
+        if [ -z "$TARGET_PID" ]; then
+          TARGET_PID=$(ps -ef | grep -v "observer" | grep -v "ps -ef" | grep -v "/pause" | awk 'NR>1 {print $1}' | head -n 1)
+        fi
+
+        echo "Tracking PID $TARGET_PID using cumulative child ticks..."
+        
+        MAX_MEM=0
+        MAX_CPU=0
+        CLK_TCK=$(getconf CLK_TCK)
+        PAGE_SIZE=$(getconf PAGESIZE)
+
+        while [ -d "/proc/$TARGET_PID" ]; do
+          # --- RAM: Check RSS memory size of the parent shell ---
+          if [ -f "/proc/$TARGET_PID/statm" ]; then
+            PAGES=$(cat /proc/$TARGET_PID/statm | awk '{print $2}')
+            MEM_KB=$(expr $PAGES \* $PAGE_SIZE / 1024)
+            if [ $MEM_KB -gt $MAX_MEM ]; then MAX_MEM=$MEM_KB; fi
+          fi
+          
+          # --- CPU: Capture parent + cumulative exited children ticks ---
+          STAT1=$(cat /proc/$TARGET_PID/stat 2>/dev/null)
+          if [ -z "$STAT1" ]; then break; fi
+          
+          # Sum fields: 14(utime) + 15(stime) + 16(cutime) + 17(cstime)
+          TOTAL1=$(echo $STAT1 | awk '{print $14 + $15 + $16 + $17}')
+          
+          sleep 1
+          
+          STAT2=$(cat /proc/$TARGET_PID/stat 2>/dev/null)
+          if [ -z "$STAT2" ]; then break; fi
+          TOTAL2=$(echo $STAT2 | awk '{print $14 + $15 + $16 + $17}')
+          
+          # Calculate the core usage rate over that 1-second window
+          TICKS_USED=$(expr $TOTAL2 - $TOTAL1)
+          CPU_CORES=$(echo "$TICKS_USED $CLK_TCK" | awk '{printf "%.2f", $1 / $2}')
+          
+          # Track peak CPU core utilization
+          IS_PEAK=$(echo "$CPU_CORES $MAX_CPU" | awk '{if ($1 > $2) print 1; else print 0}')
+          if [ "$IS_PEAK" -eq 1 ]; then MAX_CPU=$CPU_CORES; fi
+        done
+        
+        # Sizing Calculations (Giving a base minimum floor for tiny containers)
+        MAX_MB=$(expr $MAX_MEM / 1024)
+        if [ $MAX_MB -lt 4 ]; then MAX_MB=4; fi
+        REQ_MEM=$(expr $MAX_MB + 15)
+        LIM_MEM=$(expr $REQ_MEM \* 2)
+        
+        REQ_CPU=$MAX_CPU
+        # If CPU registered as 0.00, default request/limit floor to avoid 0 values
+        IS_ZERO=$(echo "$REQ_CPU" | awk '{if ($1 == 0.00) print 1; else print 0}')
+        if [ "$IS_ZERO" -eq 1 ]; then
+          REQ_CPU="0.05"
+          LIM_CPU="0.10"
+        else
+          LIM_CPU=$(echo "$MAX_CPU" | awk '{printf "%.2f", $1 * 1.5}')
+        fi
+        
+        echo "---------------------------------------------------"
+        echo "FULL PROFILING RESULTS FOR BAREBONE-APP:"
+        echo "  Peak Memory Consumed : ${MAX_MB} MB"
+        echo "  Peak CPU Cores Used  : ${MAX_CPU} Cores"
+        echo "---------------------------------------------------"
+        echo "RECOMMENDED SIZING VALUES:"
+        echo "  RAM -> Request (X): ${REQ_MEM}Mi | Limit (Y): ${LIM_MEM}Mi"
+        echo "  CPU -> Request (X): ${REQ_CPU}  | Limit (Y): ${LIM_CPU}"
+        echo "---------------------------------------------------"
