@@ -1,0 +1,8 @@
+apiVersion: tekton.dev/v1
+kind: TaskRun
+metadata:
+  generateName: build-with-observer-run-
+spec:
+  serviceAccountName: observer-sa
+  taskRef:
+    name: build-with-observer
