@@ -5,121 +5,192 @@ metadata:
 spec:
   restartPolicy: Never
   shareProcessNamespace: true
+  volumes:
+  - name: shared
+    emptyDir: {}
   containers:
-  - name: barebone-app
+  - name: step-1
     image: alpine
     command: ["/bin/sh", "-c"]
+    volumeMounts:
+    - name: shared
+      mountPath: /shared
     args:
       - |
-        echo "PROFILE_TARGET_MARKER: generating CPU/RAM load..."
-        for i in $(seq 1 15); do
-          dd if=/dev/urandom bs=1M count=50 2>/dev/null | md5sum > /dev/null
-          sleep 0.5
+        echo "PROFILE_TARGET_MARKER_STEP_1: step-1 (lint) running..."
+        for i in $(seq 1 5); do
+          dd if=/dev/urandom bs=1M count=20 2>/dev/null | md5sum > /dev/null
+          sleep 0.3
         done
-        echo "App finished."
-        sleep 10
+        echo "step-1 finished."
+        touch /shared/step1_done
+
+  - name: step-2
+    image: alpine
+    command: ["/bin/sh", "-c"]
+    volumeMounts:
+    - name: shared
+      mountPath: /shared
+    args:
+      - |
+        while [ ! -f /shared/step1_done ]; do sleep 0.2; done
+        echo "PROFILE_TARGET_MARKER_STEP_2: step-2 (build) running..."
+        for i in $(seq 1 10); do
+          dd if=/dev/urandom bs=1M count=80 2>/dev/null | md5sum > /dev/null
+          sleep 0.4
+        done
+        echo "step-2 finished."
+        touch /shared/step2_done
+
+  - name: step-3
+    image: alpine
+    command: ["/bin/sh", "-c"]
+    volumeMounts:
+    - name: shared
+      mountPath: /shared
+    args:
+      - |
+        while [ ! -f /shared/step2_done ]; do sleep 0.2; done
+        echo "PROFILE_TARGET_MARKER_STEP_3: step-3 (test) running..."
+        for i in $(seq 1 20); do
+          dd if=/dev/urandom bs=1M count=30 2>/dev/null | md5sum > /dev/null
+          sleep 0.2
+        done
+        echo "step-3 finished."
+        touch /shared/step3_done
 
   - name: observer
     image: alpine
     command: ["/bin/sh", "-c"]
     args:
       - |
-        echo "Observer active. Waiting for target process..."
-        WAIT=0
-        TARGET_PID=""
-        while [ -z "$TARGET_PID" ] && [ "$WAIT" -lt 100 ]; do
-          TARGET_PID=$(ps -ef | grep "PROFILE_TARGET_MARKER" | grep -v grep | awk '{print $1}' | head -n1)
-          [ -z "$TARGET_PID" ] && sleep 0.2
-          WAIT=$((WAIT + 1))
-        done
-        if [ -z "$TARGET_PID" ]; then
-          echo "ERROR: could not detect target PID within timeout."
-          exit 1
-        fi
-        echo "Tracking PID $TARGET_PID and its live descendant tree..."
+        echo "Observer active. Will track step-1, step-2, step-3 in sequence."
 
         CLK_TCK=$(getconf CLK_TCK 2>/dev/null); [ -z "$CLK_TCK" ] && CLK_TCK=100
         PAGE_KB=$(getconf PAGESIZE 2>/dev/null)
         if [ -n "$PAGE_KB" ]; then PAGE_KB=$((PAGE_KB / 1024)); else PAGE_KB=4; fi
 
-        MAX_RSS_KB=0
-        MAX_CPU_CORES=0
-        PREV_TICKS=0
-        PREV_TS=$(date +%s)
-        FIRST=1
+        RESULT_LINES=""
 
-        while [ -d "/proc/$TARGET_PID" ]; do
-          ALL_PIDS=""
-          for d in /proc/[0-9]*; do
-            ALL_PIDS="$ALL_PIDS ${d#/proc/}"
+        track_step() {
+          STEP_NAME="$1"
+          STEP_MARKER="$2"
+
+          echo "--- ${STEP_NAME}: waiting for target process (marker: ${STEP_MARKER}) ---"
+          WAIT=0
+          TARGET_PID=""
+          while [ -z "$TARGET_PID" ] && [ "$WAIT" -lt 150 ]; do
+            TARGET_PID=$(ps -ef | grep "$STEP_MARKER" | grep -v grep | awk -v self="$$" '$1 != self {print $1}' | head -n1)
+            [ -z "$TARGET_PID" ] && sleep 0.2
+            WAIT=$((WAIT + 1))
           done
+          if [ -z "$TARGET_PID" ]; then
+            echo "ERROR: could not detect ${STEP_NAME} process within timeout."
+            STEP_PEAK_CPU="0.00"
+            STEP_PEAK_MB="0"
+            return 1
+          fi
+          echo "${STEP_NAME}: tracking PID $TARGET_PID and its live descendant tree..."
 
-          SET=" $TARGET_PID "
-          ROUND=0
-          CHANGED=1
-          while [ "$CHANGED" -eq 1 ] && [ "$ROUND" -lt 15 ]; do
-            CHANGED=0
-            for p in $ALL_PIDS; do
-              case "$SET" in *" $p "*) continue ;; esac
+          MAX_RSS_KB=0
+          MAX_CPU_CORES=0
+          PREV_TICKS=0
+          PREV_TS=$(date +%s)
+          FIRST=1
+
+          while [ -d "/proc/$TARGET_PID" ]; do
+            ALL_PIDS=""
+            for d in /proc/[0-9]*; do
+              ALL_PIDS="$ALL_PIDS ${d#/proc/}"
+            done
+
+            SET=" $TARGET_PID "
+            ROUND=0
+            CHANGED=1
+            while [ "$CHANGED" -eq 1 ] && [ "$ROUND" -lt 15 ]; do
+              CHANGED=0
+              for p in $ALL_PIDS; do
+                case "$SET" in *" $p "*) continue ;; esac
+                [ -f "/proc/$p/stat" ] || continue
+                STATLINE=$(cat /proc/$p/stat 2>/dev/null) || continue
+                PPID=$(echo "$STATLINE" | awk -F')' '{n=split($2,a," "); print a[2]}')
+                case "$SET" in
+                  *" $PPID "*) SET="$SET$p "; CHANGED=1 ;;
+                esac
+              done
+              ROUND=$((ROUND + 1))
+            done
+
+            SUM_TICKS=0
+            SUM_RSS_PAGES=0
+            for p in $SET; do
               [ -f "/proc/$p/stat" ] || continue
               STATLINE=$(cat /proc/$p/stat 2>/dev/null) || continue
-              PPID=$(echo "$STATLINE" | awk -F')' '{n=split($2,a," "); print a[2]}')
-              case "$SET" in
-                *" $PPID "*) SET="$SET$p "; CHANGED=1 ;;
-              esac
+              READ=$(echo "$STATLINE" | awk -F')' '{n=split($2,a," "); print a[12], a[13], a[14], a[15]}')
+              UT=$(echo $READ | awk '{print $1}'); UT=${UT:-0}
+              ST=$(echo $READ | awk '{print $2}'); ST=${ST:-0}
+              CUT=$(echo $READ | awk '{print $3}'); CUT=${CUT:-0}
+              CST=$(echo $READ | awk '{print $4}'); CST=${CST:-0}
+              SUM_TICKS=$((SUM_TICKS + UT + ST + CUT + CST))
+
+              if [ -f "/proc/$p/statm" ]; then
+                RSS_PAGES=$(awk '{print $2}' /proc/$p/statm 2>/dev/null)
+                RSS_PAGES=${RSS_PAGES:-0}
+                SUM_RSS_PAGES=$((SUM_RSS_PAGES + RSS_PAGES))
+              fi
             done
-            ROUND=$((ROUND + 1))
-          done
 
-          SUM_TICKS=0
-          SUM_RSS_PAGES=0
-          for p in $SET; do
-            [ -f "/proc/$p/stat" ] || continue
-            STATLINE=$(cat /proc/$p/stat 2>/dev/null) || continue
-            READ=$(echo "$STATLINE" | awk -F')' '{n=split($2,a," "); print a[12], a[13], a[14], a[15]}')
-            UT=$(echo $READ | awk '{print $1}'); UT=${UT:-0}
-            ST=$(echo $READ | awk '{print $2}'); ST=${ST:-0}
-            CUT=$(echo $READ | awk '{print $3}'); CUT=${CUT:-0}
-            CST=$(echo $READ | awk '{print $4}'); CST=${CST:-0}
-            SUM_TICKS=$((SUM_TICKS + UT + ST + CUT + CST))
+            SUM_RSS_KB=$((SUM_RSS_PAGES * PAGE_KB))
+            [ "$SUM_RSS_KB" -gt "$MAX_RSS_KB" ] && MAX_RSS_KB=$SUM_RSS_KB
 
-            if [ -f "/proc/$p/statm" ]; then
-              RSS_PAGES=$(awk '{print $2}' /proc/$p/statm 2>/dev/null)
-              RSS_PAGES=${RSS_PAGES:-0}
-              SUM_RSS_PAGES=$((SUM_RSS_PAGES + RSS_PAGES))
+            NOW_TS=$(date +%s)
+            if [ "$FIRST" -eq 0 ]; then
+              DT=$((NOW_TS - PREV_TS)); [ "$DT" -lt 1 ] && DT=1
+              DELTA=$((SUM_TICKS - PREV_TICKS))
+              CPU_CORES=$(awk -v d="$DELTA" -v t="$CLK_TCK" -v s="$DT" 'BEGIN{printf "%.2f", d/t/s}')
+              IS_MAX=$(awk -v c="$CPU_CORES" -v m="$MAX_CPU_CORES" 'BEGIN{print (c>m)?1:0}')
+              [ "$IS_MAX" -eq 1 ] && MAX_CPU_CORES=$CPU_CORES
+              echo "  sample: cpu=${CPU_CORES} cores | rss=$((SUM_RSS_KB/1024))Mi | tree_size=$(echo $SET | wc -w)"
             fi
+            FIRST=0
+            PREV_TICKS=$SUM_TICKS
+            PREV_TS=$NOW_TS
+            sleep 1
           done
 
-          SUM_RSS_KB=$((SUM_RSS_PAGES * PAGE_KB))
-          [ "$SUM_RSS_KB" -gt "$MAX_RSS_KB" ] && MAX_RSS_KB=$SUM_RSS_KB
+          MAX_MB=$((MAX_RSS_KB / 1024))
+          [ "$MAX_MB" -lt 1 ] && MAX_MB=1
 
-          NOW_TS=$(date +%s)
-          if [ "$FIRST" -eq 0 ]; then
-            DT=$((NOW_TS - PREV_TS)); [ "$DT" -lt 1 ] && DT=1
-            DELTA=$((SUM_TICKS - PREV_TICKS))
-            CPU_CORES=$(awk -v d="$DELTA" -v t="$CLK_TCK" -v s="$DT" 'BEGIN{printf "%.2f", d/t/s}')
-            IS_MAX=$(awk -v c="$CPU_CORES" -v m="$MAX_CPU_CORES" 'BEGIN{print (c>m)?1:0}')
-            [ "$IS_MAX" -eq 1 ] && MAX_CPU_CORES=$CPU_CORES
-            echo "sample: cpu=${CPU_CORES} cores | rss=$((SUM_RSS_KB/1024))Mi | tree_size=$(echo $SET | wc -w)"
-          fi
-          FIRST=0
-          PREV_TICKS=$SUM_TICKS
-          PREV_TS=$NOW_TS
-          sleep 1
+          echo "${STEP_NAME} result: peak CPU=${MAX_CPU_CORES} cores, peak RAM=${MAX_MB}Mi"
+          STEP_PEAK_CPU="$MAX_CPU_CORES"
+          STEP_PEAK_MB="$MAX_MB"
+          return 0
+        }
+
+        track_step "step-1" "PROFILE_TARGET_MARKER_STEP_1"
+        RESULT_LINES="${RESULT_LINES}
+        step-1 ${STEP_PEAK_CPU} ${STEP_PEAK_MB}"
+
+        track_step "step-2" "PROFILE_TARGET_MARKER_STEP_2"
+        RESULT_LINES="${RESULT_LINES}
+        step-2 ${STEP_PEAK_CPU} ${STEP_PEAK_MB}"
+
+        track_step "step-3" "PROFILE_TARGET_MARKER_STEP_3"
+        RESULT_LINES="${RESULT_LINES}
+        step-3 ${STEP_PEAK_CPU} ${STEP_PEAK_MB}"
+
+        echo "==================================================="
+        echo "PER-STEP PROFILING RESULT"
+        echo "==================================================="
+        printf "%-8s %10s %10s %12s %10s %12s\n" "STEP" "PEAK_CPU" "PEAK_RAM" "CPU_LIMIT" "RAM_REQ" "RAM_LIMIT"
+        echo "$RESULT_LINES" | while read -r NAME CPU MB; do
+          [ -z "$NAME" ] && continue
+          CPU_LIMIT=$(awk -v c="$CPU" 'BEGIN{printf "%.2f", c*1.2}')
+          RAM_REQ=$(awk -v m="$MB" 'BEGIN{printf "%.0f", m*1.1}')
+          RAM_LIMIT=$(awk -v m="$MB" 'BEGIN{printf "%.0f", m*1.3}')
+          printf "%-8s %9s %9sMi %11s %9sMi %11sMi\n" "$NAME" "$CPU" "$MB" "$CPU_LIMIT" "$RAM_REQ" "$RAM_LIMIT"
         done
-
-        MAX_MB=$((MAX_RSS_KB / 1024))
-        [ "$MAX_MB" -lt 1 ] && MAX_MB=1
-
-        echo "---------------------------------------------------"
-        echo "PROFILING RESULT (full descendant tree):"
-        echo "  Peak CPU : ${MAX_CPU_CORES} cores"
-        echo "  Peak RAM : ${MAX_MB} Mi"
-        echo "---------------------------------------------------"
-        echo "PROVISIONAL single-run sizing (not production values):"
-        echo "  CPU -> request: ${MAX_CPU_CORES}  | limit: $(awk -v c="$MAX_CPU_CORES" 'BEGIN{printf "%.2f", c*1.2}')"
-        echo "  RAM -> request: $(awk -v m="$MAX_MB" 'BEGIN{printf "%.0f", m*1.1}')Mi | limit: $(awk -v m="$MAX_MB" 'BEGIN{printf "%.0f", m*1.3}')Mi"
-        echo "---------------------------------------------------"
-        echo "NOTE: this is ONE run. Repeat across ~20 runs and use"
-        echo "median (request) / P95+buffer (limit) before trusting"
-        echo "these as real resource values."
+        echo "==================================================="
+        echo "NOTE: single-run values, noisy. Repeat ~20 runs per"
+        echo "step and use median (request) / P95+buffer (limit)"
+        echo "before trusting these as real per-step sizing."
